@@ -8,7 +8,7 @@
 
 Swipe right to spare one, left to kill it. Written in [Blood](https://github.com/anomalyco/blood). Obviously.
 
-[![Watch the 33-second promo](assets/poster.jpg)](promo/blood-on-the-wall-promo-gory.mp4)
+[![Watch the 33-second promo](assets/poster.jpg)](https://cdn.jsdelivr.net/gh/jeffrydegrande/blood-on-the-wall@main/promo/blood-on-the-wall-promo-gory.mp4)
 
 *Click for the 33-second promo. Sound on.*
 
