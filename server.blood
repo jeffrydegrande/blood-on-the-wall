@@ -1,0 +1,93 @@
+namespace blood_on_the_wall
+
+priv const R_PAGE: u32 = 1
+priv const R_SCENE: u32 = 2
+priv const R_IMG: u32 = 3
+priv const R_JUDGE: u32 = 4
+priv const R_UNDO: u32 = 5
+priv const R_BYE: u32 = 6
+priv const R_FOLDERS: u32 = 7
+priv const R_PICK: u32 = 8
+priv const R_PING: u32 = 9
+priv const R_DISPLAYS: u32 = 10
+priv const R_HANG: u32 = 11
+priv const R_AGAIN: u32 = 12
+
+/// Every route starts with a random token, so another web page cannot trash files by guessing
+/// the port.
+pub layer Web: http.App needs { Room, std.sys.Fs, std.sys.Process } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/{token}/", R_PAGE)?
+        b.add(.Get, "/{token}/scene", R_SCENE)?
+        b.add(.Get, "/{token}/img/{id}", R_IMG)?
+        b.add(.Post, "/{token}/judge/{id}/{verdict}", R_JUDGE)?
+        b.add(.Post, "/{token}/undo", R_UNDO)?
+        b.add(.Post, "/{token}/bye", R_BYE)?
+        b.add(.Post, "/{token}/folders", R_FOLDERS)?
+        b.add(.Post, "/{token}/pick", R_PICK)?
+        b.add(.Post, "/{token}/ping", R_PING)?
+        b.add(.Get, "/{token}/displays", R_DISPLAYS)?
+        b.add(.Post, "/{token}/hang/{id}/{slot}", R_HANG)?
+        b.add(.Post, "/{token}/again", R_AGAIN)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if !Room.admits(req.param(0) ?? "") { return http.Response.status(404) }
+        match req.route_id() {
+            1 => {
+                Room.arrive()
+                http.Response.text(200, page()).with_content_type("text/html; charset=utf-8").with_header("Cache-Control", "no-store")
+            }
+            2 => {
+                // On a reload the old page's goodbye can land after the new page's request.
+                Room.arrive()
+                http.Response.json(200, Room.scene()).with_header("Cache-Control", "no-store")
+            }
+            3 => image(number(req.param(1)))
+            4 => {
+                let verdict = req.param(2) ?? ""
+                if verdict != "yay" && verdict != "nay" { return http.Response.status(400) }
+                http.Response.json(200, Room.judge(number(req.param(1)), verdict))
+            }
+            5 => http.Response.json(200, Room.undo())
+            6 => {
+                Room.leave()
+                http.Response.no_content()
+            }
+            7 => http.Response.json(200, Room.browse(asked_path(req)))
+            8 => http.Response.json(200, Room.pick(asked_path(req)))
+            9 => {
+                Room.ping()
+                http.Response.no_content()
+            }
+            10 => http.Response.json(200, displays())
+            11 => {
+                let .Some(v) = Room.victim(number(req.param(1))) else { return http.Response.status(404) }
+                http.Response.json(200, hang(v.path, number(req.param(2))))
+            }
+            12 => http.Response.json(200, Room.judge_again(asked_path(req)))
+            _ => http.Response.status(404)
+        }
+    }
+}
+
+/// The folder named in a request body, or the empty default.
+priv fn asked_path(req: http.Request) -> str {
+    let body = std.text.from_utf8_slice(req.body_bytes()) catch { std.Malformed { .. } => return "" }
+    let ask = std.json.decode<Ask>(body) catch { _ => return "" }
+    ask.path.clone()
+}
+
+/// A route number, or one no wallpaper has.
+priv fn number(raw: Option<str>) -> u64 {
+    std.num.parse_u64(raw ?? "") catch { std.Malformed { .. } | std.Overflow => std.u64.MAX }
+}
+
+priv fn image(id: u64) -> http.Response needs { Room, std.sys.Fs } {
+    let .Some(v) = Room.victim(id) else { return http.Response.status(404) }
+    let bytes = std.sys.Fs.read(v.path) catch { std.sys.IoError { .. } => return http.Response.status(404) }
+    http.Response.bytes(200, move bytes)
+        .with_content_type(mime_of(v.path) ?? "application/octet-stream")
+        .with_header("Cache-Control", "private, max-age=600")
+}

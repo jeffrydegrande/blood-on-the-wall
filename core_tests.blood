@@ -1,0 +1,253 @@
+namespace blood_on_the_wall
+
+priv const SETTINGS: str = """
+[wallpaper]
+directory = "~/walls/tech"
+per_monitor_directories = true
+    [wallpaper.default]
+    path = "/x/a.jpg"
+    [wallpaper.monitor.DP-2]
+    directory = "/w/nord"
+    [wallpaper.monitor.HDMI-A-1]
+    directory = "/w/cold"
+    [wallpaper.monitor.DP-9]
+    directory = "/w/nord"
+"""
+
+test "monitor folders join the shared one" {
+    assert noctalia_dirs(SETTINGS, "/home/j")? == ["/home/j/walls/tech", "/w/nord", "/w/cold"]
+}
+
+test "monitor folders are ignored when the switch is off" {
+    let off = SETTINGS.replace("directories = true", "directories = false")
+    assert noctalia_dirs(off, "/home/j")? == ["/home/j/walls/tech"]
+}
+
+test "only images and videos are victims" {
+    assert mime_of("A.JPG") == .Some("image/jpeg")
+    assert mime_of("README.md").is_none()
+}
+
+test "undo pops the last verdict and torn lines are ignored" {
+    let log = "{\"verdict\":\"yay\",\"path\":\"/a\",\"size\":1,\"trash\":\"\"}\n{\"verdict\":\"nay\",\"path\":\"/b\",\"size\":1,\"trash\":\"b\"}\n{\"verdict\":\"undo\",\"path\":\"/b\",\"size\":0,\"trash\":\"\"}\n{\"verd"
+    let got = replay(log)
+    assert got.len() == 1
+    assert got[0].path == "/a"
+}
+
+test "a file is buried and comes back intact" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/it's a 100% cat.png", "meow")?
+        let name = bury("/t", "/w/it's a 100% cat.png", "2026-12-29T21:30:00")?
+        assert !std.sys.Fs.exists("/w/it's a 100% cat.png")?
+        assert std.sys.Fs.read_text("/t/info/$name.trashinfo")?.contains("100%25%20cat.png")
+        std.sys.write_text("/w/it's a 100% cat.png", "impostor")?
+        let second = bury("/t", "/w/it's a 100% cat.png", "2026-12-29T21:30:01")?
+        assert second != name
+        exhume("/t", name, "/w/it's a 100% cat.png")?
+        assert std.sys.Fs.read_text("/w/it's a 100% cat.png")? == "meow"
+    }
+}
+
+test "spared files stay hidden, resurrected ones do not" {
+    let all: Vec<Victim> = [
+        Victim { path: "/a", dir: "/", size: 1 }
+        Victim { path: "/b", dir: "/", size: 1 }
+        Victim { path: "/c", dir: "/", size: 1 }
+    ]
+    let log: Vec<Entry> = [Entry { verdict: "yay", path: "/a" }, Entry { verdict: "nay", path: "/b" }]
+    assert remaining(all, log) == [1, 2]
+}
+
+priv fn fresh() -> State needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/w")?
+    std.sys.Fs.make_dir_all("/s")?
+    std.sys.write_text("/w/a.png", "aa")?
+    std.sys.write_text("/w/b.jpg", "bbbb")?
+    std.sys.write_text("/w/README.md", "no")?
+    State { victims: scan(["/w"])?, ledger: [], dirs: ["/w"], ledger_path: "/s/log", trash_root: "/t", token: "t", home: "/home/j", settings_path: "/s/settings.toml", folder_path: "/s/folder" }
+}
+
+test "a session kills, spares, undoes and remembers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = fresh()?
+        assert s.victims.len() == 2
+        assert judge_in(mut s, 0, "nay").ok
+        assert judge_in(mut s, 1, "yay").ok
+        assert !std.sys.Fs.exists("/w/a.png")?
+        assert scene_of(s).spilled == 2
+        assert scene_of(s).cards.is_empty()
+        // A new run reads the same story back.
+        assert read_ledger("/s/log")? == s.ledger
+        assert undo_in(mut s).verdict == "yay"
+        // The one killed in this run must not come back with it.
+        assert scene_of(s).cards.len() == 1
+        assert scene_of(s).cards[0].name == "b.jpg"
+        assert undo_in(mut s).verdict == "nay"
+        assert std.sys.Fs.read_text("/w/a.png")? == "aa"
+        assert !undo_in(mut s).ok
+        assert read_ledger("/s/log")?.len() == 0
+        assert scene_of(s).cards.len() == 2
+    }
+}
+
+test "a kill from an earlier run can be undone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = fresh()?
+        assert judge_in(mut s, 0, "nay").ok
+        let later = State { victims: scan(["/w"])?, ledger: read_ledger("/s/log")?, dirs: ["/w"], ledger_path: "/s/log", trash_root: "/t", token: "t", home: "/home/j", settings_path: "/s/settings.toml", folder_path: "/s/folder" }
+        assert later.victims.len() == 1
+        let back = undo_in(mut later)
+        assert back.ok
+        assert back.id == .Some(1)
+        assert std.sys.Fs.exists("/w/a.png")?
+        assert scene_of(later).cards.len() == 2
+    }
+}
+
+test "killing a file that is already gone reports it and records nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = fresh()?
+        std.sys.Fs.remove("/w/a.png")?
+        assert !judge_in(mut s, 0, "nay").ok
+        assert s.ledger.is_empty()
+    }
+}
+
+priv fn days(n: i64) -> i64 { n * 86_400_000_000_000 }
+
+/// Kills both wallpapers and dates the burials: a.png on day 0, b.jpg on day 5.
+priv fn two_graves() -> State needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let s = fresh()?
+    assert judge_in(mut s, 0, "nay").ok
+    assert judge_in(mut s, 1, "nay").ok
+    std.sys.Fs.set_times("/t/info/a.png.trashinfo", .At(std.time.Timestamp { ns: 0 }), .At(std.time.Timestamp { ns: 0 }))?
+    std.sys.Fs.set_times("/t/info/b.jpg.trashinfo", .At(std.time.Timestamp { ns: days(5) }), .At(std.time.Timestamp { ns: days(5) }))?
+    s
+}
+
+test "a kill is deleted after a week and not a moment sooner" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = two_graves()?
+        assert reap("/t", "/s/log", mut s.ledger, std.time.Timestamp { ns: days(7) - 1 })?.is_empty()
+        let gone = reap("/t", "/s/log", mut s.ledger, std.time.Timestamp { ns: days(7) })?
+        assert gone.len() == 1
+        assert !std.sys.Fs.exists("/t/files/a.png")?
+        assert !std.sys.Fs.exists("/t/info/a.png.trashinfo")?
+        assert std.sys.Fs.read_text("/t/files/b.jpg")? == "bbbb"
+        assert read_ledger("/s/log")? == s.ledger
+        // Still counted as a kill, the younger one still comes back, the deleted one says so.
+        assert scene_of(s).kills == 2
+        assert undo_in(mut s).ok
+        assert undo_in(mut s).error.contains("deleted after")
+        assert reap("/t", "/s/log", mut s.ledger, std.time.Timestamp { ns: days(90) })?.is_empty()
+    }
+}
+
+test "a stranger's file under a reused trash name survives" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = two_graves()?
+        std.sys.write_text("/t/files/a.png", "precious")?
+        std.sys.write_text("/t/info/a.png.trashinfo", "[Trash Info]\nPath=/home/me/a.png\nDeletionDate=2026-01-01T00:00:00\n")?
+        let _ = reap("/t", "/s/log", mut s.ledger, std.time.Timestamp { ns: days(900) })?
+        assert std.sys.Fs.read_text("/t/files/a.png")? == "precious"
+    }
+}
+
+test "folders are counted all the way down and picking one scans it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = fresh()?
+        std.sys.Fs.make_dir_all("/w/omarchy/nord")?
+        std.sys.write_text("/w/omarchy/nord/deep.png", "deep")?
+        std.sys.write_text("/w/omarchy/top.webp", "top")?
+        assert judge_in(mut s, 1, "yay").ok
+        let seen = browse(s, "/w")
+        assert seen.ok && seen.here.count == 4 && seen.here.left == 3
+        assert seen.folders.len() == 1 && seen.folders[0].count == 2
+        assert pick(mut s, "/w/omarchy").ok
+        let scene = scene_of(s)
+        assert scene.cards.len() == 2
+        assert scene.cards[0].folder == "omarchy/nord"
+        assert scene.cards[0].id >= 2
+        assert std.sys.Fs.read_text("/s/folder")? == "/w/omarchy"
+        // Undo reaches back into the folder we just left.
+        assert undo_in(mut s).ok
+        assert scene_of(s).cards.len() == 3
+    }
+}
+
+test "home and anything above it is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = fresh()?
+        std.sys.Fs.make_dir_all("/home/j/walls")?
+        assert !pick(mut s, "/home/j").ok
+        assert !pick(mut s, "/").ok
+        assert !pick(mut s, "/nope").ok
+        assert scene_of(s).cards.len() == 2
+        assert pick(mut s, "/home/j/walls").ok
+    }
+}
+
+test "the picker starts where all current folders meet" {
+    assert common_folder(["/h/j/W/tech", "/h/j/W/omarchy/nord", "/h/j/W/omarchy/cold"], "/h/j") == "/h/j/W"
+    assert common_folder(["/h/j/a", "/h/j/b"], "/h/j") == "/h/j/a"
+    assert common_folder(["/x/walls"], "/h/j") == "/x/walls"
+}
+
+test "verdicts from the bloodbath days move along, once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/st/bloodbath")?
+        std.sys.write_text("/st/bloodbath/verdicts.jsonl", "old")?
+        assert settle_in("/st")? == "/st/blood-on-the-wall"
+        assert std.sys.Fs.read_text("/st/blood-on-the-wall/verdicts.jsonl")? == "old"
+        assert !std.sys.Fs.exists("/st/bloodbath")?
+        // A stray old folder never replaces the current one.
+        std.sys.Fs.make_dir_all("/st/bloodbath")?
+        let _ = settle_in("/st")?
+        assert std.sys.Fs.read_text("/st/blood-on-the-wall/verdicts.jsonl")? == "old"
+    }
+}
+
+test "the server outlives a reload but not its window" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = fresh()?
+        assert !is_over_at(s, SILENCE_MS * 10, true)
+        assert !is_over_at(s, SILENCE_MS, false)
+        assert is_over_at(s, SILENCE_MS + 1, false)
+        s.leaving_ms = .Some(1000)
+        assert !is_over_at(s, 1000 + GRACE_MS, true)
+        assert is_over_at(s, 1001 + GRACE_MS, true)
+    }
+}
+
+test "screens come out left to right, without the ones that are off" {
+    let niri = r#"{"HDMI-A-1":{"name":"HDMI-A-1","make":"X","modes":[{"width":2560}],"current_mode":0,"logical":{"x":2560,"y":0,"width":2560,"height":1440,"scale":1.0,"transform":"Normal"}},"DP-3":{"name":"DP-3","logical":null},"DP-2":{"name":"DP-2","logical":{"x":0,"y":0,"width":2560,"height":1440,"scale":1.0,"transform":"Normal"}}}"#
+    let got = parse_displays(niri)?
+    assert got.len() == 2
+    assert got[0].name == "DP-2"
+    assert got[1].name == "HDMI-A-1"
+}
+
+test "judging a folder again forgets who was spared there and nowhere else" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = fresh()?
+        std.sys.Fs.make_dir_all("/w/nord")?
+        std.sys.write_text("/w/nord/n.png", "n")?
+        std.sys.write_text("/w/nord/m.png", "m")?
+        assert pick(mut s, "/w").ok
+        for c in scene_of(s).cards { assert judge_in(mut s, c.id, if c.name == "m.png" { "nay" } else { "yay" }).ok }
+        assert scene_of(s).cards.is_empty()
+        assert judge_again(mut s, "/w/nord").ok
+        // n.png is back on trial, m.png stays dead, and /w keeps its two pardons.
+        assert scene_of(s).cards.len() == 1
+        assert scene_of(s).cards[0].name == "n.png"
+        assert scene_of(s).spared == 2
+        assert scene_of(s).kills == 1
+        assert read_ledger("/s/log")? == s.ledger
+        assert !judge_again(mut s, "/home/j").ok
+        assert pick(mut s, "/w").ok
+        assert judge_again(mut s, "").ok
+        assert scene_of(s).cards.len() == 3
+    }
+}

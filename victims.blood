@@ -1,0 +1,48 @@
+namespace blood_on_the_wall
+
+/// `dead` marks a kill made while this program is running; the scan only ever finds the living.
+@derive(Eq)
+pub struct Victim { path: str, dir: str, size: u64, dead: bool = false }
+
+priv const MAX_DEPTH: u64 = 12
+
+/// The content type for a wallpaper file name, or `None` for a file we never touch.
+pub fn mime_of(name: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(name)
+    if low.ends_with(".jpg") || low.ends_with(".jpeg") { return .Some("image/jpeg") }
+    if low.ends_with(".png") { return .Some("image/png") }
+    if low.ends_with(".webp") { return .Some("image/webp") }
+    if low.ends_with(".gif") { return .Some("image/gif") }
+    if low.ends_with(".avif") { return .Some("image/avif") }
+    if low.ends_with(".bmp") { return .Some("image/bmp") }
+    if low.ends_with(".mp4") { return .Some("video/mp4") }
+    if low.ends_with(".webm") { return .Some("video/webm") }
+    .None
+}
+
+/// Every wallpaper under `dirs`, subfolders included. Hidden entries and symlinks are skipped,
+/// and so is a subfolder we may not read.
+pub fn scan(dirs: Vec<str>) -> Vec<Victim> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Victim> = []
+    let seen: Set<str> = Set.new()
+    for d in dirs { walk(d, 0, mut out, mut seen)? }
+    out
+}
+
+priv fn walk(dir: str, depth: u64, mut out: Vec<Victim>, mut seen: Set<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > MAX_DEPTH { return }
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.starts_with(".") { continue }
+        let path = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => walk(path, depth + 1, mut out, mut seen) catch { std.sys.IoError { .. } => continue }
+            .File => {
+                if mime_of(e.name).is_some() && seen.insert(path.clone()) {
+                    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+                    out.push(Victim { path, dir: dir.clone(), size: st.len })
+                }
+            }
+            _ => {}
+        }
+    }
+}

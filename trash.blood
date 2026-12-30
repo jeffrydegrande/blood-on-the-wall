@@ -1,0 +1,53 @@
+namespace blood_on_the_wall
+
+/// Moves `path` into the desktop trash at `root` (the freedesktop.org layout, so file managers can
+/// restore it) and answers the name it got there. Nothing is
+/// deleted here; see `reap`.
+pub fn bury(root: str, path: str, date: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(root, "files"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "info"))?
+    let name = free_name(root, leaf(path))?
+    let info = info_path(root, name)
+    std.sys.write_text(info, "[Trash Info]\nPath=${encode_path(path)}\nDeletionDate=$date\n")?
+    errdefer { std.sys.Fs.remove(info) ?? () }
+    std.sys.Fs.rename(path, std.path.join(std.path.join(root, "files"), name))?
+    name
+}
+
+/// Puts a buried file back. Refuses to overwrite something that has since taken its place.
+pub fn exhume(root: str, name: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { fail std.sys.IoError { kind: .Exists, path: path.clone() } }
+    std.sys.Fs.rename(std.path.join(std.path.join(root, "files"), name), path)?
+    std.sys.Fs.remove(info_path(root, name)) ?? ()
+}
+
+pub fn leaf(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { start = i + 1 } }
+    path[start..path.len()].clone()
+}
+
+/// Percent-encodes a path the way `.trashinfo` files want it, keeping the slashes.
+pub fn encode_path(path: str) -> str {
+    let out = ""
+    let first = true
+    for part in path.split("/") {
+        if !first { out.push("/") }
+        first = false
+        std.url.encode_component(mut out, part)
+    }
+    out
+}
+
+priv fn info_path(root: str, name: str) -> str {
+    std.path.join(std.path.join(root, "info"), "$name.trashinfo")
+}
+
+priv fn free_name(root: str, base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = std.path.join(root, "files")
+    loop (n: u64 = 1) {
+        let name = if n == 1 { base.clone() } else { "$n-$base" }
+        if !std.sys.Fs.exists(std.path.join(files, name))? && !std.sys.Fs.exists(info_path(root, name))? { break name }
+        continue(n + 1)
+    }
+}

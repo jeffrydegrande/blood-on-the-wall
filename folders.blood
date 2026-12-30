@@ -1,0 +1,151 @@
+namespace blood_on_the_wall
+
+/// What the page posts when it names a folder.
+@derive(std.Json)
+pub struct Ask { path: str = "" }
+
+/// `count` is every wallpaper below the folder, `left` the ones not judged yet. `partial` means
+/// the tree was too big to finish counting.
+@derive(std.Json)
+pub struct Folder { name: str, path: str, count: u64, left: u64, partial: bool }
+
+@derive(std.Json)
+pub struct Listing { ok: bool, error: str = "", here: Folder, parent: str, folders: Vec<Folder>, too_wide: bool, noctalia: Vec<str> }
+
+priv struct Tally { count: u64 = 0, left: u64 = 0, budget: u64 }
+
+/// How many directory entries one look at a folder may read, so browsing a home folder stays quick.
+priv const BUDGET: u64 = 60000
+
+/// Lists the folders inside `path` with their wallpaper counts. An empty `path` starts at the
+/// folder that holds everything being judged now.
+pub fn browse(s: State, path: str) -> Listing needs { std.sys.Fs } {
+    let at = if path.is_empty() { common_folder(s.dirs, s.home) } else { path.clone() }
+    let full = std.sys.Fs.resolve(at) catch { std.sys.IoError { path: p, kind } => return no_listing("cannot open $p ($kind)") }
+    let entries = std.sys.Fs.list(full) catch { std.sys.IoError { path: p, kind } => return no_listing("cannot open $p ($kind)") }
+    let spared = spared_paths(s.ledger)
+    let total = Tally { budget: BUDGET }
+    let folders: Vec<Folder> = []
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let child = std.path.join(full, e.name)
+        match e.kind {
+            .Dir => {
+                let t = Tally { budget: total.budget }
+                tally(child, 1, spared, mut t)
+                total.count += t.count
+                total.left += t.left
+                total.budget = t.budget
+                folders.push(Folder { name: e.name.clone(), path: child, count: t.count, left: t.left, partial: t.budget == 0 })
+            }
+            .File => if mime_of(e.name).is_some() {
+                total.count += 1
+                if !spared.contains(child) { total.left += 1 }
+            }
+            _ => {}
+        }
+    }
+    let here = Folder { name: leaf(full), path: full.clone(), count: total.count, left: total.left, partial: total.budget == 0 }
+    let parent = if full == "/" { "" } else { std.path.parent(full) ?? "" }
+    Listing { ok: true, here, parent: parent.clone(), folders, too_wide: is_too_wide(full, s.home), noctalia: noctalia_now(s) }
+}
+
+/// Makes `path` the folder on trial and remembers it. An empty `path` follows Noctalia instead.
+pub fn pick(mut s: State, path: str) -> Outcome needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    if path.is_empty() {
+        dirs = noctalia_now(s)
+        if dirs.is_empty() { return refused("Noctalia has no wallpaper folder set") }
+    } else {
+        let full = std.sys.Fs.resolve(path) catch { std.sys.IoError { path: p, kind } => return refused("cannot open $p ($kind)") }
+        if is_too_wide(full, s.home) { return refused("$full is too wide: it holds far more than wallpapers") }
+        dirs.push(full)
+    }
+    let found = scan(dirs) catch { std.sys.IoError { path: p, kind } => return refused("cannot read $p ($kind)") }
+    let choice = if path.is_empty() { "" } else { dirs[0].clone() }
+    std.sys.write_text(s.folder_path, choice) catch { std.sys.IoError { path: p, kind } => return refused("could not write $p ($kind)") }
+    // Old numbers stay taken, so a picture the browser cached can never pass for a new one.
+    s.base = s.victims.len()
+    for v in found { s.victims.push(v.clone()) }
+    s.dirs = dirs
+    s.unasked = false
+    Outcome { ok: true }
+}
+
+/// Forgets who was spared in `path` and below, then puts that folder on trial again. An empty
+/// `path` means the folders on trial now. The dead stay dead.
+pub fn judge_again(mut s: State, path: str) -> Outcome needs { std.sys.Fs } {
+    let dirs = s.dirs.clone()
+    if !path.is_empty() {
+        let full = std.sys.Fs.resolve(path) catch { std.sys.IoError { path: p, kind } => return refused("cannot open $p ($kind)") }
+        if is_too_wide(full, s.home) { return refused("$full is too wide: it holds far more than wallpapers") }
+        dirs = [full]
+    }
+    for d in dirs {
+        append(s.ledger_path, Entry { verdict: "reset", path: d.clone() }) catch {
+            std.sys.IoError { path: p, kind } => return refused("could not write $p ($kind)")
+        }
+        s.ledger = without_spared(s.ledger, d)
+    }
+    if path.is_empty() { Outcome { ok: true } } else { pick(mut s, path) }
+}
+
+/// The deepest folder that contains all of `dirs`, or the first of them when that would be the
+/// home folder or something above it.
+pub fn common_folder(dirs: Vec<str>, home: str) -> str {
+    if dirs.is_empty() { return home.clone() }
+    let best = dirs[0].clone()
+    for d in dirs {
+        while !is_within(d, best) {
+            best = (std.path.parent(best) ?? "/").clone()
+            if best == "/" { break }
+        }
+    }
+    if is_too_wide(best, home) { dirs[0].clone() } else { best }
+}
+
+/// True for the home folder and everything above it. Judging those would put every icon and
+/// screenshot on the machine on trial.
+pub fn is_too_wide(path: str, home: str) -> bool { is_within(home, path) }
+
+pub fn is_within(path: str, root: str) -> bool {
+    root == "/" || path == root || path.starts_with("$root/")
+}
+
+/// The folder of a wallpaper as a person would say it: `Wallpapers/omarchy/nord`.
+pub fn short_folder(dir: str, roots: Vec<str>) -> str {
+    for r in roots {
+        if is_within(dir, r) { return "${leaf(r)}${dir[r.len()..dir.len()]}" }
+    }
+    leaf(dir)
+}
+
+priv fn tally(dir: str, depth: u64, spared: Set<str>, mut t: Tally) needs { std.sys.Fs } {
+    if depth > MAX_DEPTH || t.budget == 0 { return }
+    // A folder we may not read simply has nothing to show.
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if t.budget == 0 { return }
+        t.budget -= 1
+        if e.name.starts_with(".") { continue }
+        let path = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => tally(path, depth + 1, spared, mut t)
+            .File => if mime_of(e.name).is_some() {
+                t.count += 1
+                if !spared.contains(path) { t.left += 1 }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn noctalia_now(s: State) -> Vec<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(s.settings_path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
+    noctalia_dirs(text, s.home) catch { toml.Error { .. } => [] }
+}
+
+priv fn no_listing(why: str) -> Listing {
+    let nowhere = Folder { name: "", path: "", count: 0, left: 0, partial: false }
+    Listing { ok: false, error: why.clone(), here: nowhere, parent: "", folders: [], too_wide: true, noctalia: [] }
+}

@@ -1,0 +1,37 @@
+namespace blood_on_the_wall
+
+/// The folders Noctalia is showing right now: the shared one, plus each monitor's own folder
+/// when "separate folders per monitor" is on. Duplicates and empty entries are dropped.
+pub fn noctalia_dirs(text: str, home: str) -> Vec<str> fails { toml.Error } {
+    let doc = toml.parse(text)?
+    let out: Vec<str> = []
+    let .Some(wall) = doc.get("wallpaper") else { return out }
+    if wall.get_str("directory") is .Some(d) { push_dir(mut out, d, home) }
+    if !(wall.get_bool("per_monitor_directories") ?? false) { return out }
+    if wall.get("monitor") is .Some(monitors) {
+        match monitors {
+            .Table(entries) => {
+                for e in entries {
+                    if e.value.get_str("directory") is .Some(d) { push_dir(mut out, d, home) }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn expand_home(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") {
+        let rest = path[2..path.len()].clone()
+        return std.path.join(home, rest)
+    }
+    path.clone()
+}
+
+priv fn push_dir(mut out: Vec<str>, dir: str, home: str) {
+    if dir.is_empty() { return }
+    let full = expand_home(dir, home)
+    if !out.contains(full) { out.push(full) }
+}

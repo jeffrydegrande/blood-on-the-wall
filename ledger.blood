@@ -1,0 +1,63 @@
+namespace blood_on_the_wall
+
+/// One line of the verdict log. `verdict` is "yay", "nay", "undo", "reset" when everything spared
+/// under the folder `path` is to be judged again, or "gone" once a kill has been deleted for good. `trash` is the name the file got in the trash, so an undo can bring it back
+/// even after a restart; a kill without one is beyond saving.
+@derive(std.Json, Eq)
+pub struct Entry { verdict: str, path: str, size: u64 = 0, trash: str = "" }
+
+/// Replays the log into the verdicts that still stand, oldest first. A line cut short by a
+/// crash is ignored.
+pub fn replay(text: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let .Ok(e) = (try std.json.decode<Entry>(line)) else { continue }
+        if e.verdict == "undo" {
+            let _ = out.pop() catch { std.NotFound { .. } => continue }
+        } else if e.verdict == "gone" {
+            for i in 0..out.len() { if out[i].path == e.path && out[i].trash == e.trash { out[i].trash = "" } }
+        } else if e.verdict == "reset" {
+            out = without_spared(out, e.path)
+        } else {
+            out.push(e)
+        }
+    }
+    out
+}
+
+pub fn read_ledger(path: str) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? { return [] }
+    replay(std.sys.Fs.read_text(path)?)
+}
+
+pub fn append(path: str, e: Entry) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "${std.json.encode(e)}\n")?
+}
+
+/// What is left to judge. Among files found on disk only a "yay" hides one: something killed in
+/// an earlier run that is back was put there again, so it stands trial again.
+/// Victims before `base` belong to a folder picked earlier in this run.
+pub fn remaining(all: Vec<Victim>, ledger: Vec<Entry>, base: u64 = 0) -> Vec<u64> {
+    let spared = spared_paths(ledger)
+    let out: Vec<u64> = []
+    for i in base..all.len() { if !all[i].dead && !spared.contains(all[i].path) { out.push(i) } }
+    out
+}
+
+pub fn spared_paths(ledger: Vec<Entry>) -> Set<str> {
+    let spared: Set<str> = Set.new()
+    for e in ledger { if e.verdict == "yay" { let _ = spared.insert(e.path.clone()) } }
+    spared
+}
+
+/// The verdicts minus every "yay" under `folder`. Kills stay, so they can still be undone.
+pub fn without_spared(ledger: Vec<Entry>, folder: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for e in ledger {
+        if e.verdict != "yay" || !is_within(e.path, folder) { out.push(e.clone()) }
+    }
+    out
+}

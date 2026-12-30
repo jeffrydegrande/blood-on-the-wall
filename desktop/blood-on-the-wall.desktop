@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Blood on the wall
+GenericName=Wallpaper culling
+Comment=Swipe right to spare a wallpaper, left to kill it
+Exec=blood-on-the-wall
+Icon=blood-on-the-wall
+Terminal=false
+Categories=Graphics;Utility;
+Keywords=wallpaper;background;noctalia;swipe;blood;
+StartupNotify=false
+StartupWMClass=blood-on-the-wall

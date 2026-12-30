@@ -1,0 +1,166 @@
+namespace blood_on_the_wall
+
+priv const USAGE: str = """
+blood-on-the-wall: swipe right to spare a wallpaper, left to kill it.
+
+usage: blood-on-the-wall [--no-open] [FOLDER...]
+
+Subfolders are included. Without a FOLDER it judges the one you picked last time in the window
+(press o), or the folders Noctalia is using right now.
+Killed wallpapers wait in the desktop trash. The first run after 7 days deletes them. Wallpapers you spared are never shown again.
+"""
+
+/// `unasked` is true on a first run: nobody has named or picked a folder yet.
+priv struct Plan { dirs: Vec<str>, open: bool, unasked: bool }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals } {
+    try {
+        let args = std.os.args()
+        if args.contains("--help") || args.contains("-h") {
+            std.sys.Stdio.write_out(USAGE)?
+            return 0
+        }
+        let .Some(home) = std.sys.home_dir() else { return die("HOME is not set") }
+        let .Some(state_home) = std.sys.state_dir() else { return die("no state folder") }
+        let own = settle_in(state_home)?
+        let settings_path = std.path.join(state_home, "noctalia/settings.toml")
+        let folder_path = std.path.join(own, "folder")
+        let plan = plan_from(args, home, settings_path, folder_path)?
+        for d in plan.dirs {
+            if !std.sys.Fs.exists(d)? { return die("no such folder: $d") }
+        }
+        let victims = scan(plan.dirs)?
+        let ledger_path = std.path.join(own, "verdicts.jsonl")
+        let ledger = read_ledger(ledger_path)?
+        let data_home = std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(home, ".local/share")
+        let trash_root = std.path.join(data_home, "Trash")
+        let gone = reap(trash_root, ledger_path, mut ledger, std.sys.Clock.wall())?
+        if gone.len() > 0 { std.sys.Stdio.eprintln("deleted for good after $GRACE_DAYS days in the trash: ${gone.len()}") }
+        let token = std.enc.hex_str(std.sys.Random.bytes(16)?)
+
+        let left = remaining(victims, ledger).len()
+        std.sys.Stdio.eprintln("${victims.len()} wallpapers, $left awaiting judgement")
+        for d in plan.dirs { std.sys.Stdio.eprintln("  $d") }
+
+        let listener = http.listen(0)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/$token/"
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+
+        let window: Option<i32> = if plan.open { open_window(url, home) } else { std.sys.Stdio.eprintln(url); .None }
+        defer close_window(window)
+
+        let state = State {
+            victims, ledger, dirs: plan.dirs.clone(), ledger_path
+            trash_root, token, home, settings_path, folder_path, unasked: plan.unasked, seen_ms: now_ms()
+        }
+        let cell: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(move state)
+        defer std.sync.Shared.release_mutex<State>(move cell)
+        provide { Room.Live(cell), Web } {
+            let options = http.ServeOptions { tick_ms: .Some(500), drain_ms: 500 }
+            let watched = window.is_some()
+            http.serve_on_signals(listener, signals, options, { _ =>
+                // A closing browser often dies before its page can say goodbye.
+                if watched && has_exited(window) {
+                    watched = false
+                    Room.leave()
+                }
+                if Room.is_over(watched) { .Stop } else { .Continue }
+            })?
+        }
+        0
+    } catch {
+        std.sys.IoError { path, kind } => die("$path: $kind")
+        std.Malformed { .. } => die("a file that should be text is not UTF-8")
+        toml.Error { line, msg, .. } => die("Noctalia settings.toml, line $line: $msg")
+        http.RouteConflict.Duplicate { path, .. } | http.RouteConflict.InvalidPattern { path, .. } => die("server.blood: broken route $path")
+        http.RouteConflict.AmbiguousParam { first_path, .. } | http.RouteConflict.AmbiguousAffix { first_path, .. } => die("server.blood: ambiguous route $first_path")
+        http.RouteConflict.DuplicateRouteId { id } => die("server.blood: route id $id is used twice")
+        http.RouteConflict.BacktrackLimitExceeded { .. } => die("server.blood: the route table is too ambiguous to match")
+        e => die("system call failed: $e")
+    }
+}
+
+/// Answers this program's state folder. It was called bloodbath for its first evening, so the
+/// verdicts and folder choice from then move along.
+pub fn settle_in(state_home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let own = std.path.join(state_home, "blood-on-the-wall")
+    let old = std.path.join(state_home, "bloodbath")
+    if !std.sys.Fs.exists(own)? && std.sys.Fs.exists(old)? { std.sys.Fs.rename(old, own)? }
+    std.sys.Fs.make_dir_all(own)?
+    own
+}
+
+priv fn die(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-on-the-wall: $why")
+    1
+}
+
+priv fn plan_from(args: Vec<str>, home: str, settings_path: str, folder_path: str) -> Plan needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, toml.Error } {
+    let dirs: Vec<str> = []
+    let open = true
+    for a in args {
+        if a == "--no-open" { open = false } else { dirs.push(std.sys.Fs.resolve(expand_home(a, home))?) }
+    }
+    if !dirs.is_empty() { return Plan { dirs, open, unasked: false } }
+    let asked = std.sys.Fs.exists(folder_path)?
+    let picked = if asked { std.sys.Fs.read_text(folder_path)?.trim().clone() } else { "" }
+    // A picked folder that has since vanished falls back to Noctalia, and the window asks again.
+    if !picked.is_empty() && std.sys.Fs.exists(picked)? { return Plan { dirs: [picked], open, unasked: false } }
+    if std.sys.Fs.exists(settings_path)? {
+        for d in noctalia_dirs(std.sys.Fs.read_text(settings_path)?, home)? {
+            if std.sys.Fs.exists(d)? { dirs.push(d.clone()) }
+        }
+    }
+    Plan { dirs, open, unasked: !asked || !picked.is_empty() || dirs.is_empty() }
+}
+
+/// Opens a bare window with its own browser profile, so extensions such as Vimium do not eat
+/// the keys, and answers its process id. Falls back to the default browser, which cannot be watched.
+priv fn open_window(url: str, home: str) -> Option<i32> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    for name in ["google-chrome-stable", "google-chrome", "chromium", "brave", "vivaldi"] {
+        if std.sys.which(name, .BinaryOnly) is .Some(bin) {
+            let cmd = std.sys.command(bin)
+            std.sys.arg(mut cmd, "--app=$url")
+            std.sys.arg(mut cmd, "--user-data-dir=${std.path.join(home, ".cache/blood-on-the-wall/browser")}")
+            std.sys.arg(mut cmd, "--class=blood-on-the-wall")
+            std.sys.arg(mut cmd, "--no-first-run")
+            std.sys.arg(mut cmd, "--no-default-browser-check")
+            std.sys.arg(mut cmd, "--disable-background-mode")
+            if launch(cmd) is .Some(pid) { return .Some(pid) }
+        }
+    }
+    let cmd = std.sys.command("xdg-open")
+    std.sys.arg(mut cmd, url)
+    if launch(cmd).is_none() { std.sys.Stdio.eprintln("open this yourself: $url") }
+    .None
+}
+
+/// Starts `cmd` in its own session. Nobody reaps it while we run, so its id cannot be reused.
+priv fn launch(cmd: std.sys.Command) -> Option<i32> needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let .Ok(child) = (try std.sys.spawn_io(cmd, options)) else { return .None }
+    match std.sys.IoChild.detach(move child) {
+        std.Result.Ok { value } => .Some(value.to_i32())
+        std.Result.Err { error: std.sys.IoDetachError { child: leftover, error: _ } } => {
+            std.sys.IoChild.abort(move leftover)
+            .None
+        }
+    }
+}
+
+/// True once the browser is gone. It stays our unreaped child until we end, so Linux lists it as
+/// a zombie (`Z`) rather than handing its id to another program.
+priv fn has_exited(window: Option<i32>) -> bool needs { std.sys.Fs } {
+    let .Some(pid) = window else { return true }
+    let stat = std.sys.Fs.read_text("/proc/$pid/stat") catch { std.sys.IoError { .. } | std.Malformed { .. } => return true }
+    stat.contains(") Z ") || stat.contains(") X ")
+}
+
+/// Asks a window that is still open to close, as after Ctrl-C.
+priv fn close_window(window: Option<i32>) needs { std.sys.Fs, std.sys.Process } {
+    if window is .Some(pid) {
+        if !has_exited(window) { std.sys.Process.kill(pid.to_u64(), 15) ?? () }
+    }
+}

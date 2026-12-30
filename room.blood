@@ -1,0 +1,172 @@
+namespace blood_on_the_wall
+
+/// Everything the running program knows. Victims keep their index for the whole session, so the
+/// page only ever names a file by number, never by path.
+pub struct State {
+    victims: Vec<Victim>
+    ledger: Vec<Entry>
+    dirs: Vec<str>
+    ledger_path: str
+    trash_root: str
+    token: str
+    home: str
+    settings_path: str
+    folder_path: str
+    base: u64 = 0
+    unasked: bool = false
+    leaving_ms: Option<i64> = .None
+    seen_ms: i64 = 0
+}
+
+@derive(std.Json)
+pub struct Card { id: u64, name: str, folder: str, size: u64, video: bool }
+
+@derive(std.Json)
+pub struct Scene { cards: Vec<Card>, dirs: Vec<str>, total: u64, kills: u64, spared: u64, spilled: u64, can_undo: bool, ask_folder: bool }
+
+@derive(std.Json)
+pub struct Outcome { ok: bool, error: str = "", id: Option<u64> = .None, verdict: str = "" }
+
+pub service Room {
+    fn admits(token: str) -> bool
+    fn scene() -> Scene
+    fn victim(id: u64) -> Option<Victim>
+    fn judge(id: u64, verdict: str) -> Outcome
+    fn undo() -> Outcome
+    fn browse(path: str) -> Listing
+    fn pick(path: str) -> Outcome
+    fn judge_again(path: str) -> Outcome
+    fn arrive()
+    fn leave()
+    fn ping()
+    fn is_over(watched: bool) -> bool
+}
+
+/// How long the server outlives its window. A page reload takes far less than this.
+pub const GRACE_MS: i64 = 2500
+
+/// How long a window we cannot watch may stay silent. The page pings every 20 seconds, and
+/// browsers slow a hidden page down to once a minute.
+pub const SILENCE_MS: i64 = 180_000
+
+pub layer Room.Live(cell: view std.sync.Shared<std.sync.Mutex<State>>): Room needs { std.sys.Fs, std.sys.Clock } {
+    fn admits(token: str) -> bool { std.sync.Shared.with_mutex(cell, { s => s.token == token }) }
+
+    fn scene() -> Scene { std.sync.Shared.with_mutex(cell, { s => scene_of(s) }) }
+
+    fn victim(id: u64) -> Option<Victim> { std.sync.Shared.with_mutex(cell, { s => s.victims.get_cloned(id) }) }
+
+    fn judge(id: u64, verdict: str) -> Outcome { std.sync.Shared.with_mutex(cell, { mut s => judge_in(mut s, id, verdict) }) }
+
+    fn undo() -> Outcome { std.sync.Shared.with_mutex(cell, { mut s => undo_in(mut s) }) }
+
+    fn browse(path: str) -> Listing { std.sync.Shared.with_mutex(cell, { s => blood_on_the_wall.browse(s, path) }) }
+
+    fn pick(path: str) -> Outcome { std.sync.Shared.with_mutex(cell, { mut s => blood_on_the_wall.pick(mut s, path) }) }
+
+    fn judge_again(path: str) -> Outcome { std.sync.Shared.with_mutex(cell, { mut s => blood_on_the_wall.judge_again(mut s, path) }) }
+
+    fn arrive() {
+        let now = now_ms()
+        std.sync.Shared.with_mutex(cell, { mut s =>
+            s.leaving_ms = .None
+            s.seen_ms = now
+        })
+    }
+
+    fn ping() {
+        let now = now_ms()
+        std.sync.Shared.with_mutex(cell, { mut s => s.seen_ms = now })
+    }
+
+    fn leave() {
+        let now = now_ms()
+        std.sync.Shared.with_mutex(cell, { mut s => s.leaving_ms = .Some(now) })
+    }
+
+    fn is_over(watched: bool) -> bool {
+        let now = now_ms()
+        std.sync.Shared.with_mutex(cell, { s => is_over_at(s, now, watched) })
+    }
+}
+
+/// Over once a goodbye has stood for the grace period. `watched` says the browser process is
+/// known to be alive; without that, a long silence counts as gone too.
+pub fn is_over_at(s: State, now: i64, watched: bool) -> bool {
+    if s.leaving_ms is .Some(t) { return now - t > GRACE_MS }
+    !watched && now - s.seen_ms > SILENCE_MS
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+
+pub fn scene_of(s: State) -> Scene {
+    let cards: Vec<Card> = []
+    for id in remaining(s.victims, s.ledger, s.base) {
+        let v = s.victims[id].clone()
+        let name = leaf(v.path)
+        let video = (mime_of(name) ?? "").starts_with("video/")
+        cards.push(Card { id, name, folder: short_folder(v.dir, s.dirs), size: v.size, video })
+    }
+    let kills: u64 = 0
+    let spared: u64 = 0
+    let spilled: u64 = 0
+    for e in s.ledger {
+        if e.verdict == "nay" { kills += 1; spilled += e.size } else { spared += 1 }
+    }
+    Scene { cards, dirs: s.dirs.clone(), total: s.victims.len() - s.base, kills, spared, spilled, can_undo: s.ledger.len() > 0, ask_folder: s.unasked }
+}
+
+pub fn judge_in(mut s: State, id: u64, verdict: str) -> Outcome needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(v) = s.victims.get_cloned(id) else { return refused("no such wallpaper") }
+    let entry = Entry { verdict: verdict.clone(), path: v.path.clone(), size: v.size }
+    if verdict == "nay" {
+        entry.trash = bury(s.trash_root, v.path, stamp()) catch {
+            std.sys.IoError { path, kind } => return refused("could not trash $path ($kind)")
+        }
+    }
+    let written = try append(s.ledger_path, entry)
+    if written is .Err(e) {
+        // A kill nobody recorded could not be undone, so take it back.
+        if verdict == "nay" { exhume(s.trash_root, entry.trash, v.path) ?? () }
+        return refused("could not write ${e.path} (${e.kind})")
+    }
+    s.ledger.push(entry)
+    if verdict == "nay" { s.victims[id].dead = true }
+    Outcome { ok: true, id: .Some(id), verdict: verdict.clone() }
+}
+
+pub fn undo_in(mut s: State) -> Outcome needs { std.sys.Fs } {
+    if s.ledger.is_empty() { return refused("nothing to undo") }
+    let last = s.ledger[s.ledger.len() - 1].clone()
+    if last.verdict == "nay" {
+        if last.trash.is_empty() { return refused("${leaf(last.path)} was deleted after its $GRACE_DAYS days in the trash") }
+        let back = try exhume(s.trash_root, last.trash, last.path)
+        if back is .Err(e) { return refused("could not bring back ${last.path} (${e.kind})") }
+    }
+    let noted = try append(s.ledger_path, Entry { verdict: "undo", path: last.path.clone() })
+    if noted is .Err(e) { return refused("could not write ${e.path} (${e.kind})") }
+    s.ledger.pop() catch { std.NotFound { .. } => return refused("nothing to undo") }
+    let id: Option<u64> = .None
+    for i in s.base..s.victims.len() { 
+        if s.victims[i].path == last.path {
+            s.victims[i].dead = false
+            id = .Some(i)
+        }
+    }
+    if id.is_none() {
+        // Judged in an earlier run or another folder, so it has no number here yet.
+        id = .Some(s.victims.len())
+        s.victims.push(Victim { path: last.path.clone(), dir: parent_of(last.path), size: last.size })
+    }
+    Outcome { ok: true, id, verdict: last.verdict.clone() }
+}
+
+priv fn refused(why: str) -> Outcome { Outcome { ok: false, error: why.clone() } }
+
+priv fn parent_of(path: str) -> str { std.path.parent(path) ?? "/" }
+
+/// Local time the way `.trashinfo` wants it.
+priv fn stamp() -> str needs { std.sys.Clock } {
+    let dt = std.time.local(std.sys.Clock.wall()) catch { std.sys.IoError { .. } => return "1970-01-01T00:00:00" }
+    std.time.format_civil(dt, "%Y-%m-%dT%H:%M:%S")
+}

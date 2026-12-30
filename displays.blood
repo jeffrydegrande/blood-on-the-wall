@@ -1,0 +1,65 @@
+namespace blood_on_the_wall
+
+/// One connected screen, in the order a person reads them: left to right, then top to bottom.
+@derive(std.Json, Eq)
+pub struct Display { name: str, x: i64, y: i64 }
+
+/// The parts we use of what `niri msg --json outputs` prints: a table of outputs by name, where
+/// a screen that is switched off has no `logical` place.
+@derive(std.Json)
+priv struct NiriOutput { logical: Option<NiriPlace> = .None }
+
+@derive(std.Json)
+priv struct NiriPlace { x: i64, y: i64 }
+
+pub fn parse_displays(text: str) -> Vec<Display> fails { std.json.Bad } {
+    let outputs = std.json.decode<Map<str, NiriOutput>>(text)?
+    let out: Vec<Display> = []
+    for (name, o) in outputs.entries() {
+        if o.logical is .Some(at) { out.push(Display { name: name.clone(), x: at.x, y: at.y }) }
+    }
+    out.sort_by({ (a: Display, b: Display) -> std.Ordering => if a.x == b.x { a.y.cmp(b.y) } else { a.x.cmp(b.x) } })
+    out
+}
+
+/// The screens niri has on, or none when niri is not there to ask.
+pub fn displays() -> Vec<Display> needs { std.sys.Process } {
+    let cmd = quick_command("niri", ["msg", "--json", "outputs"])
+    let out = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => return [] }
+    parse_displays(out.stdout) catch { std.json.Bad { .. } => [] }
+}
+
+/// Puts `path` on screen number `slot`, counted from 1. The number after the last screen means
+/// all of them. Answers what it was put on.
+pub fn hang(path: str, slot: u64) -> Outcome needs { std.sys.Process } {
+    if !is_hangable(path) { return refused("Noctalia only shows still pictures, not videos") }
+    let screens = displays()
+    if screens.is_empty() { return refused("could not ask niri which screens are on") }
+    let args: Vec<str> = ["msg", "wallpaper-set"]
+    let on = "every screen"
+    if slot >= 1 && slot <= screens.len() {
+        on = screens[slot - 1].name.clone()
+        args.push(on.clone())
+    } else if slot != screens.len() + 1 {
+        return refused("there is no screen $slot")
+    }
+    args.push(path.clone())
+    let cmd = quick_command("noctalia", args)
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { kind, .. } => return refused("could not run noctalia ($kind)")
+        std.sys.Nonzero { output } => return refused("Noctalia refused: ${output.stdout.trim()} ${output.stderr.trim()}")
+    }
+    Outcome { ok: true, verdict: on }
+}
+
+priv const PATIENCE_NS: u64 = 5_000_000_000
+
+/// Not `std.sys.argv_command`: that one throws away what the program prints.
+priv fn quick_command(program: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, PATIENCE_NS)
+    cmd
+}
+
+priv fn is_hangable(path: str) -> bool { (mime_of(path) ?? "").starts_with("image/") }

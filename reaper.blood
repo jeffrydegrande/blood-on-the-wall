@@ -1,0 +1,37 @@
+namespace blood_on_the_wall
+
+/// How long a kill waits in the trash before it is deleted for good.
+pub const GRACE_DAYS: i64 = 7
+priv const DAY_NS: i64 = 86_400_000_000_000
+
+/// Deletes the kills whose grace period is over and answers the ones that went. It only touches
+/// files this program buried: the log must name the body, and its `.trashinfo` must still point
+/// at the same wallpaper, since an emptied trash can hand the same name to someone else's file.
+pub fn reap(root: str, ledger_path: str, mut ledger: Vec<Entry>, now: std.time.Timestamp) -> Vec<Entry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let gone: Vec<Entry> = []
+    for i in 0..ledger.len() {
+        let e = ledger[i].clone()
+        if e.verdict != "nay" || e.trash.is_empty() { continue }
+        if !is_ours(root, e) || !is_due(root, e, now)? { continue }
+        let body = std.path.join(std.path.join(root, "files"), e.trash)
+        if std.sys.Fs.exists(body)? { std.sys.Fs.remove(body)? }
+        std.sys.Fs.remove(info_path(root, e.trash))?
+        append(ledger_path, Entry { verdict: "gone", path: e.path.clone(), trash: e.trash.clone() })?
+        ledger[i].trash = ""
+        gone.push(e)
+    }
+    gone
+}
+
+priv fn is_ours(root: str, e: Entry) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(info_path(root, e.trash)) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return false
+    }
+    text.lines().contains("Path=${encode_path(e.path)}")
+}
+
+/// The `.trashinfo` file is written at the moment of the kill, so its age is the body's age.
+priv fn is_due(root: str, e: Entry, now: std.time.Timestamp) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(info_path(root, e.trash))?
+    now.ns - st.modified.ns >= GRACE_DAYS * DAY_NS
+}
