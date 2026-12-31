@@ -7,6 +7,10 @@ pub struct State {
     ledger: Vec<Entry>
     dirs: Vec<str>
     ledger_path: str
+    graves: Vec<Entry>
+    graves_path: str
+    veiled: bool = false
+    veil_path: str
     trash_root: str
     token: str
     home: str
@@ -25,7 +29,7 @@ pub struct Card { id: u64, name: str, folder: str, size: u64, video: bool }
 pub struct Scene { cards: Vec<Card>, dirs: Vec<str>, total: u64, kills: u64, spared: u64, spilled: u64, can_undo: bool, ask_folder: bool }
 
 @derive(std.Json)
-pub struct Outcome { ok: bool, error: str = "", id: Option<u64> = .None, verdict: str = "" }
+pub struct Outcome { ok: bool, error: str = "", id: Option<u64> = .None, verdict: str = "", buried: Vec<str> = [] }
 
 pub service Room {
     fn admits(token: str) -> bool
@@ -36,6 +40,9 @@ pub service Room {
     fn browse(path: str) -> Listing
     fn pick(path: str) -> Outcome
     fn judge_again(path: str) -> Outcome
+    fn bury_folder(path: str) -> Outcome
+    fn raise_folder(path: str) -> Outcome
+    fn veil(hide: bool) -> Outcome
     fn arrive()
     fn leave()
     fn ping()
@@ -65,6 +72,12 @@ pub layer Room.Live(cell: view std.sync.Shared<std.sync.Mutex<State>>): Room nee
     fn pick(path: str) -> Outcome { std.sync.Shared.with_mutex(cell, { mut s => blood_on_the_wall.pick(mut s, path) }) }
 
     fn judge_again(path: str) -> Outcome { std.sync.Shared.with_mutex(cell, { mut s => blood_on_the_wall.judge_again(mut s, path) }) }
+
+    fn bury_folder(path: str) -> Outcome { std.sync.Shared.with_mutex(cell, { mut s => blood_on_the_wall.bury_asked(mut s, path) }) }
+
+    fn raise_folder(path: str) -> Outcome { std.sync.Shared.with_mutex(cell, { mut s => blood_on_the_wall.raise_folder(mut s, path) }) }
+
+    fn veil(hide: bool) -> Outcome { std.sync.Shared.with_mutex(cell, { mut s => blood_on_the_wall.veil(mut s, hide) }) }
 
     fn arrive() {
         let now = now_ms()
@@ -131,8 +144,10 @@ pub fn judge_in(mut s: State, id: u64, verdict: str) -> Outcome needs { std.sys.
         return refused("could not write ${e.path} (${e.kind})")
     }
     s.ledger.push(entry)
-    if verdict == "nay" { s.victims[id].dead = true }
-    Outcome { ok: true, id: .Some(id), verdict: verdict.clone() }
+    if verdict != "nay" { return Outcome { ok: true, id: .Some(id), verdict: verdict.clone() } }
+    s.victims[id].dead = true
+    let buried = [leaf(d) for d in bury_emptied(mut s, v.dir)]
+    Outcome { ok: true, id: .Some(id), verdict: verdict.clone(), buried }
 }
 
 pub fn undo_in(mut s: State) -> Outcome needs { std.sys.Fs } {
@@ -140,7 +155,10 @@ pub fn undo_in(mut s: State) -> Outcome needs { std.sys.Fs } {
     let last = s.ledger[s.ledger.len() - 1].clone()
     if last.verdict == "nay" {
         if last.trash.is_empty() { return refused("${leaf(last.path)} was deleted after its $GRACE_DAYS days in the trash") }
-        let back = try exhume(s.trash_root, last.trash, last.path)
+        let back = try {
+            reopen(mut s, parent_of(last.path))?
+            exhume(s.trash_root, last.trash, last.path)?
+        }
         if back is .Err(e) { return refused("could not bring back ${last.path} (${e.kind})") }
     }
     let noted = try append(s.ledger_path, Entry { verdict: "undo", path: last.path.clone() })

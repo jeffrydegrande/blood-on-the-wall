@@ -1,8 +1,9 @@
 namespace blood_on_the_wall
 
 /// One line of the verdict log. `verdict` is "yay", "nay", "undo", "reset" when everything spared
-/// under the folder `path` is to be judged again, or "gone" once a kill has been deleted for good. `trash` is the name the file got in the trash, so an undo can bring it back
-/// even after a restart; a kill without one is beyond saving.
+/// under the folder `path` is to be judged again, "back" when a buried folder was raised, or "gone" once
+/// a kill has been deleted for good. `trash` is the name the file got in the trash, so an undo can
+/// bring it back even after a restart; a kill without one is beyond saving.
 @derive(std.Json, Eq)
 pub struct Entry { verdict: str, path: str, size: u64 = 0, trash: str = "" }
 
@@ -17,6 +18,8 @@ pub fn replay(text: str) -> Vec<Entry> {
             let _ = out.pop() catch { std.NotFound { .. } => continue }
         } else if e.verdict == "gone" {
             for i in 0..out.len() { if out[i].path == e.path && out[i].trash == e.trash { out[i].trash = "" } }
+        } else if e.verdict == "back" {
+            out = [o.clone() for o in out if o.path != e.path || o.trash != e.trash]
         } else if e.verdict == "reset" {
             out = without_spared(out, e.path)
         } else {

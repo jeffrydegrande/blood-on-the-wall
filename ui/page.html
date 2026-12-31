@@ -43,22 +43,23 @@
   kbd { font: 600 .87em ui-monospace, monospace; margin-left: 8px; padding: 1px 6px; border: 1px solid currentColor; border-radius: 3px; }
   #tools { display: flex; gap: 12px; pointer-events: auto; text-shadow: none; min-width: 0; }
   #tools button { padding: 9px 16px; overflow: hidden; text-overflow: ellipsis; max-width: 34vw; }
-  #picker { position: fixed; inset: 0; z-index: 8; display: none; place-items: center; background: #0a0203d9; padding: 24px; }
+  #picker { position: fixed; inset: 0; z-index: 8; display: none; grid-template-rows: minmax(0, 1fr); place-items: center; background: #0a0203d9; padding: 24px; }
   #picker.open { display: grid; }
-  #panel { width: min(860px, 100%); max-height: 100%; display: flex; flex-direction: column; background: #1a0305; border: 1px solid #eadfcb40; border-radius: 6px; box-shadow: 0 30px 90px #000; }
+  #panel { width: min(860px, 100%); max-height: min(100%, 50em); display: flex; flex-direction: column; background: #1a0305; border: 1px solid #eadfcb40; border-radius: 6px; box-shadow: 0 30px 90px #000; }
   #panel h2 { font: 900 2.6em/1 "Impact", "Anton", "Arial Narrow Bold", sans-serif; color: #d8121d; filter: url(#gore); padding: 26px 28px 10px; }
   #where { padding: 0 28px 16px; overflow-wrap: anywhere; user-select: text; }
-  #rows { overflow-y: auto; border-block: 1px solid #eadfcb30; min-height: 120px; }
+  #rows { overflow-y: auto; scrollbar-color: #eadfcb73 #0a0203; border-block: 1px solid #eadfcb30; min-height: 120px; }
   .row { display: flex; align-items: center; gap: 12px; padding: 6px 16px 6px 28px; border-left: 4px solid transparent; }
   .row + .row { border-top: 1px solid #eadfcb1a; }
   .row.on { background: #4a050a; border-left-color: #ff4a3d; }
   .row .into { flex: 1; min-width: 0; display: flex; justify-content: space-between; gap: 20px; background: none; border: 0; padding: 8px 0; font-weight: 500; text-align: left; }
   .row .into b { overflow: hidden; text-overflow: ellipsis; } .row .into span { font-variant-numeric: tabular-nums; }
   .row .into:disabled { opacity: 1; }
+  .row.buried .into b { text-decoration: line-through; text-decoration-color: #ff4a3d; } .row.buried .into { font-style: italic; color: #eadfcbb3; }
   .row .again.sure { background: var(--bone); color: #2a0205; }
-  .row .again, .row .doom { padding: 6px 14px; }
+  .row .again, .row .doom, .row .dig { padding: 6px 14px; }
   #panelfoot { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 16px 28px 20px; }
-  #panelfoot p { flex: 1 1 260px; }
+  #panelfoot p { flex: 1 1 260px; line-height: 1.75; } #panelfoot p span { white-space: nowrap; }
   #end { position: fixed; inset: 0; z-index: 4; display: none; place-content: center; justify-items: center; gap: 22px; text-align: center; padding: 40px; }
   #end .word { position: static; white-space: normal; }
   #end p { font-size: 1.25em; max-width: 34em; text-shadow: 0 1px 4px #000; }
@@ -96,7 +97,7 @@
 </footer>
 <div id="picker" role="dialog" aria-modal="true" aria-labelledby="picktitle"><div id="panel">
   <h2 id="picktitle">WHO DIES TODAY?</h2><div id="where"></div><div id="rows"></div>
-  <div id="panelfoot"><p><kbd>j</kbd> <kbd>k</kbd> move &nbsp;<kbd>l</kbd> go in &nbsp;<kbd>h</kbd> go up &nbsp;<kbd>r</kbd> judge again &nbsp;<kbd>Enter</kbd> judge it</p><button id="noctalia">Follow Noctalia</button><button id="cancel">Cancel<kbd>Esc</kbd></button></div>
+  <div id="panelfoot"><p><span><kbd>j</kbd> <kbd>k</kbd> move</span> &nbsp;<span><kbd>l</kbd> go in</span> &nbsp;<span><kbd>h</kbd> go up</span> &nbsp;<span><kbd>r</kbd> judge again</span> &nbsp;<span><kbd>b</kbd> bury or bring back</span> &nbsp;<span><kbd>Enter</kbd> judge it</span></p><button id="veil"></button><button id="noctalia">Follow Noctalia</button><button id="cancel">Cancel<kbd>Esc</kbd></button></div>
 </div></div>
 <div id="oops" role="alert"></div>
 <script>
@@ -421,7 +422,7 @@ function judge(verdict, dx = 0, dy = 0) {
   current = null; queue.shift(); undoable = true;
   if (verdict === 'nay') { kills++; spilled += c.v.size; murder(c, dx, dy); } else { spared++; release(c, dx, dy); }
   play(verdict === 'nay' ? pick(['knife', 'knife', 'cleaver', 'rip']) : 'spare');
-  chain = chain.then(() => post('judge/' + c.v.id + '/' + verdict)).then(r => { if (!r.ok) throw Error(r.error); })
+  chain = chain.then(() => post('judge/' + c.v.id + '/' + verdict)).then(r => { if (!r.ok) throw Error(r.error); if (r.buried.length) note(r.buried.join(' and ') + (r.buried.length > 1 ? ' are' : ' is') + ' empty now and went to the trash too'); })
     .catch(async e => { oops('That verdict did not stick: ' + e.message); await sync().catch(() => oops('Lost contact with blood-on-the-wall. Is it still running in the terminal?')); });
   next(0);
 }
@@ -511,24 +512,42 @@ const is_open = () => $('picker').classList.contains('open');
 async function open_picker(path = '') {
   let l;
   try { l = await send('folders', { path }); if (!l.ok) throw Error(l.error); } catch (e) { return oops('Could not open that folder: ' + e.message); }
-  const from = place_now && place_now.here.path; place_now = l;
+  const from = place_now && place_now.here.path, stay = from === l.here.path, seek = stay ? rows[at].path : from; place_now = l;
   $('where').textContent = l.here.path;
-  rows = [{ ...l.here, name: 'Everything in ' + (l.here.name || '/'), all: true, barred: l.too_wide }, ...l.folders];
+  const buried = l.folders.filter(r => r.days_left != null);
+  rows = [{ ...l.here, name: 'Everything in ' + (l.here.name || '/'), all: true, barred: l.too_wide }, ...l.folders.filter(r => !l.veiled || r.days_left == null)];
   if (l.parent) rows.push({ name: 'Go up to ' + tail(l.parent), path: l.parent, up: true });
   $('rows').replaceChildren(...rows.map((r, i) => {
     const row = document.createElement('div'); row.className = 'row';
     const into = document.createElement('button'), name = document.createElement('b'), n = document.createElement('span'); into.className = 'into';
     name.textContent = r.name;
-    if (!r.up) n.textContent = r.barred ? 'too wide to judge' : (r.partial ? 'over ' : '') + r.count.toLocaleString() + (r.count === 1 ? ' wallpaper' : ' wallpapers') + (r.left < r.count ? ', ' + r.left.toLocaleString() + ' left' : '');
-    into.append(name, n); into.disabled = !!r.all; into.onclick = () => open_picker(r.path); row.append(into);
-    if (!r.up && !r.barred) { const go = document.createElement('button'); go.className = 'doom'; go.textContent = 'Judge'; go.disabled = !r.count; go.onclick = () => choose(r.path); row.append(go); }
+    const dead = r.days_left != null;
+    if (dead) { row.classList.add('buried'); n.textContent = 'in the trash, ' + (r.days_left ? r.days_left + (r.days_left === 1 ? ' day' : ' days') + ' left' : 'its week is over'); }
+    else if (r.emptied) n.textContent = 'empty';
+    else if (!r.up) n.textContent = r.barred ? 'too wide to judge' : (r.partial ? 'over ' : '') + r.count.toLocaleString() + (r.count === 1 ? ' wallpaper' : ' wallpapers') + (r.left < r.count ? ', ' + r.left.toLocaleString() + ' left' : '');
+    into.append(name, n); into.disabled = !!r.all || dead; into.onclick = () => open_picker(r.path); row.append(into);
+    if (dead || r.emptied) { const dig = document.createElement('button'); dig.className = 'dig'; dig.textContent = dead ? 'Bring back' : 'Bury'; dig.title = dead ? 'Take this folder out of the trash' : 'Put this empty folder in the trash for 7 days'; dig.onclick = () => shovel(i); row.append(dig); }
+    else if (!r.up && !r.barred) { const go = document.createElement('button'); go.className = 'doom'; go.textContent = 'Judge'; go.disabled = !r.count; go.onclick = () => choose(r.path); row.append(go); }
     if (!r.up && !r.barred && r.left < r.count) { const re = document.createElement('button'); re.className = 'again'; re.textContent = 'Judge again'; re.title = 'Forget who was spared in here and start over'; re.onclick = () => again(i); row.insertBefore(re, row.lastChild); }
     row.onpointermove = () => aim(i, false);
     return row;
   }));
+  $('veil').hidden = !buried.length; $('veil').innerHTML = (l.veiled ? 'Show ' + buried.length + ' buried' : 'Hide buried') + '<kbd>d</kbd>'; $('veil').title = buried.map(r => r.name).join('\n');
   $('noctalia').hidden = !l.noctalia.length; $('noctalia').title = l.noctalia.join('\n');
   $('picker').classList.add('open');
-  aim(Math.max(0, rows.findIndex(r => r.path === from && !r.all && !r.up)), true);
+  const i = rows.findIndex(r => r.path === seek && !r.all && !r.up);
+  aim(i < 0 && stay ? at : i, true);
+}
+// Buries an empty folder, or digs a buried one up again.
+function shovel(i) {
+  const r = rows[i], dead = r.days_left != null; if (!dead && !r.emptied) return;
+  chain = chain.then(() => send(dead ? 'raise' : 'bury', { path: r.path })).then(async a => { if (!a.ok) throw Error(a.error); play(dead ? 'undo' : 'knife'); if (place_now) await open_picker(place_now.here.path); })
+    .catch(e => oops((dead ? 'Could not bring that folder back: ' : 'Could not bury that folder: ') + e.message));
+}
+function veil() {
+  if ($('veil').hidden) return;
+  chain = chain.then(() => post('veil/' + (place_now.veiled ? 'off' : 'on'))).then(async a => { if (!a.ok) throw Error(a.error); if (place_now) await open_picker(place_now.here.path); })
+    .catch(e => oops('Could not change what is shown: ' + e.message));
 }
 function aim(i, scroll) {
   at = Math.max(0, Math.min(rows.length - 1, i));
@@ -553,10 +572,12 @@ function picker_key(k) {
   const r = rows[at];
   if (k === 'arrowdown' || k === 'j') aim(at + 1, true);
   else if (k === 'arrowup' || k === 'k') aim(at - 1, true);
-  else if (k === 'arrowright' || k === 'l') { if (!r.all) open_picker(r.path); }
+  else if (k === 'arrowright' || k === 'l') { if (!r.all && r.days_left == null) open_picker(r.path); }
   else if (k === 'arrowleft' || k === 'h' || k === 'backspace') { if (place_now.parent) open_picker(place_now.parent); }
   else if (k === 'enter') { if (r.up) open_picker(r.path); else if (!r.barred && r.count) choose(r.path); }
   else if (k === 'r') again(at);
+  else if (k === 'b') shovel(at);
+  else if (k === 'd') veil();
   else if (k === 'escape' || k === 'o') shut();
   else if (k === 'm') mute();
   else return false;
@@ -597,7 +618,7 @@ addEventListener('keydown', e => {
   e.preventDefault();
 });
 addEventListener('pointerdown', wake);
-$('folder').onclick = $('endpick').onclick = () => open_picker(); $('sound').onclick = mute; $('cancel').onclick = shut; $('endagain').onclick = () => retry(''); $('noctalia').onclick = () => choose('');
+$('folder').onclick = $('endpick').onclick = () => open_picker(); $('sound').onclick = mute; $('cancel').onclick = shut; $('veil').onclick = veil; $('endagain').onclick = () => retry(''); $('noctalia').onclick = () => choose('');
 $('kill').onclick = () => judge('nay'); $('spare').onclick = () => judge('yay'); $('undo').onclick = $('endundo').onclick = undo;
 document.querySelectorAll('button').forEach(b => b.addEventListener('click', () => b.blur()));
 setInterval(() => fetch('ping', { method: 'POST' }).catch(() => {}), 20000);
