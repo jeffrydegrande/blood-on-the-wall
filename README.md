@@ -21,6 +21,7 @@ Point it at a folder and it shows you every wallpaper in there, one at a time. T
 ## Nobody is really dead for a week
 
 - Kills are moved to your desktop trash, not deleted. `u` brings back the last one, even after a restart, and so does your file manager.
+- A folder goes to the trash with its last wallpaper, if nothing else is left in it. The folder picker still lists it, crossed out, with the days it has left. `b` brings it back, `d` hides the buried ones from the list, and undoing the kill brings back the folder too.
 - After 7 days, the next time you start the app, it deletes them for good. Change `GRACE_DAYS` in `reaper.blood` if you are more forgiving.
 - It only ever deletes files it put in the trash itself.
 - It refuses to judge your home folder or anything above it.
@@ -62,6 +63,8 @@ If your launcher cannot find the command, put its full path in the `Exec` line.
 | `1` `2` `3` | nail it up as the wallpaper on the left screen, the right one, or both |
 | `o` | pick another folder |
 | `r` in the folder picker | forget who was spared in there and judge them again |
+| `b` in the folder picker | bring a buried folder back, or bury one you emptied |
+| `d` in the folder picker | hide or show buried folders |
 | `m` | sound on or off |
 | `q` | quit |
 
@@ -73,7 +76,7 @@ A small Blood program scans the folder, keeps the verdicts and moves the files. 
 
 All the blood is drawn on canvas, and every knife, bone and squelch is synthesised in the page. There are no images or audio files in the app.
 
-- Verdicts: `~/.local/state/blood-on-the-wall/verdicts.jsonl`. Delete it to forget everything.
+- Verdicts: `~/.local/state/blood-on-the-wall/verdicts.jsonl`, and `graves.jsonl` beside it for buried folders. Delete both to forget everything.
 - Interface: `ui/page.html`. Blood has no file embedding yet, so run `sh ui/embed.sh` after editing it, then build.
 - Tests: `blood test`
 

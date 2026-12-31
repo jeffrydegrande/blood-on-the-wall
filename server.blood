@@ -12,6 +12,9 @@ priv const R_PING: u32 = 9
 priv const R_DISPLAYS: u32 = 10
 priv const R_HANG: u32 = 11
 priv const R_AGAIN: u32 = 12
+priv const R_BURY: u32 = 13
+priv const R_RAISE: u32 = 14
+priv const R_VEIL: u32 = 15
 
 /// Every route starts with a random token, so another web page cannot trash files by guessing
 /// the port.
@@ -29,6 +32,9 @@ pub layer Web: http.App needs { Room, std.sys.Fs, std.sys.Process } {
         b.add(.Get, "/{token}/displays", R_DISPLAYS)?
         b.add(.Post, "/{token}/hang/{id}/{slot}", R_HANG)?
         b.add(.Post, "/{token}/again", R_AGAIN)?
+        b.add(.Post, "/{token}/bury", R_BURY)?
+        b.add(.Post, "/{token}/raise", R_RAISE)?
+        b.add(.Post, "/{token}/veil/{hide}", R_VEIL)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -67,6 +73,9 @@ pub layer Web: http.App needs { Room, std.sys.Fs, std.sys.Process } {
                 http.Response.json(200, hang(v.path, number(req.param(2))))
             }
             12 => http.Response.json(200, Room.judge_again(asked_path(req)))
+            13 => http.Response.json(200, Room.bury_folder(asked_path(req)))
+            14 => http.Response.json(200, Room.raise_folder(asked_path(req)))
+            15 => http.Response.json(200, Room.veil(req.param(1) == .Some("on")))
             _ => http.Response.status(404)
         }
     }

@@ -7,7 +7,8 @@ usage: blood-on-the-wall [--no-open] [FOLDER...]
 
 Subfolders are included. Without a FOLDER it judges the one you picked last time in the window
 (press o), or the folders Noctalia is using right now.
-Killed wallpapers wait in the desktop trash. The first run after 7 days deletes them. Wallpapers you spared are never shown again.
+Killed wallpapers wait in the desktop trash, and so do folders they leave empty. The first run
+after 7 days deletes them. Wallpapers you spared are never shown again.
 """
 
 /// `unasked` is true on a first run: nobody has named or picked a folder yet.
@@ -34,8 +35,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let ledger = read_ledger(ledger_path)?
         let data_home = std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(home, ".local/share")
         let trash_root = std.path.join(data_home, "Trash")
-        let gone = reap(trash_root, ledger_path, mut ledger, std.sys.Clock.wall())?
-        if gone.len() > 0 { std.sys.Stdio.eprintln("deleted for good after $GRACE_DAYS days in the trash: ${gone.len()}") }
+        let graves_path = std.path.join(own, "graves.jsonl")
+        let graves = read_ledger(graves_path)?
+        let gone = reap(trash_root, ledger_path, mut ledger, std.sys.Clock.wall())?.len()
+        gone += reap(trash_root, graves_path, mut graves, std.sys.Clock.wall())?.len()
+        if gone > 0 { std.sys.Stdio.eprintln("deleted for good after $GRACE_DAYS days in the trash: $gone") }
+        let veil_path = std.path.join(own, "veil")
         let token = std.enc.hex_str(std.sys.Random.bytes(16)?)
 
         let left = remaining(victims, ledger).len()
@@ -53,6 +58,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
 
         let state = State {
             victims, ledger, dirs: plan.dirs.clone(), ledger_path
+            graves, graves_path, veiled: read_veil(veil_path), veil_path
             trash_root, token, home, settings_path, folder_path, unasked: plan.unasked, seen_ms: now_ms()
         }
         let cell: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(move state)

@@ -14,7 +14,13 @@ pub fn reap(root: str, ledger_path: str, mut ledger: Vec<Entry>, now: std.time.T
         if e.verdict != "nay" || e.trash.is_empty() { continue }
         if !is_ours(root, e) || !is_due(root, e, now)? { continue }
         let body = std.path.join(std.path.join(root, "files"), e.trash)
-        if std.sys.Fs.exists(body)? { std.sys.Fs.remove(body)? }
+        if std.sys.Fs.exists(body)? {
+            std.sys.Fs.remove(body) catch {
+                // Someone has put things in a folder since we buried it, and those are not ours.
+                std.sys.IoError { kind: .NotEmpty, .. } => continue
+                e => fail e
+            }
+        }
         std.sys.Fs.remove(info_path(root, e.trash))?
         append(ledger_path, Entry { verdict: "gone", path: e.path.clone(), trash: e.trash.clone() })?
         ledger[i].trash = ""
@@ -30,8 +36,18 @@ priv fn is_ours(root: str, e: Entry) -> bool needs { std.sys.Fs } {
     text.lines().contains("Path=${encode_path(e.path)}")
 }
 
-/// The `.trashinfo` file is written at the moment of the kill, so its age is the body's age.
 priv fn is_due(root: str, e: Entry, now: std.time.Timestamp) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let st = std.sys.Fs.stat(info_path(root, e.trash))?
-    now.ns - st.modified.ns >= GRACE_DAYS * DAY_NS
+    age_ns(root, e, now)? >= GRACE_DAYS * DAY_NS
+}
+
+/// The days a burial still has, counting a started day as a whole one. 0 means the next start
+/// deletes it.
+pub fn days_left(root: str, e: Entry, now: std.time.Timestamp) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let left = GRACE_DAYS * DAY_NS - age_ns(root, e, now)?
+    if left <= 0 { 0 } else { (left - 1) / DAY_NS + 1 }
+}
+
+/// The `.trashinfo` file is written at the moment of the kill, so its age is the body's age.
+priv fn age_ns(root: str, e: Entry, now: std.time.Timestamp) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    now.ns - std.sys.Fs.stat(info_path(root, e.trash))?.modified.ns
 }

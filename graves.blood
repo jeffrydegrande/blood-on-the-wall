@@ -1,0 +1,107 @@
+namespace blood_on_the_wall
+
+// Folders share the trash and the week with the wallpapers but not the log: `undo` pops the last
+// line of the wallpaper log, and that must stay a wallpaper.
+
+/// Puts `dir` in the trash if nothing at all is left in it. Answers whether it went.
+pub fn bury_folder(mut s: State, dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if is_too_wide(dir, s.home) || !is_bare(dir)? { return false }
+    let entry = Entry { verdict: "nay", path: dir.clone() }
+    entry.trash = bury(s.trash_root, dir, stamp())?
+    // A burial nobody recorded would never be shown or deleted, so take it back.
+    errdefer { exhume(s.trash_root, entry.trash, dir) ?? () }
+    append(s.graves_path, entry)?
+    s.graves.push(entry.clone())
+    true
+}
+
+/// After a kill in `dir`: buries that folder if the kill emptied it, then each folder above that
+/// this empties in turn, up to the folder on trial. Answers what went, innermost first.
+pub fn bury_emptied(mut s: State, dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let gone: Vec<str> = []
+    let at = dir.clone()
+    while s.dirs.any({ d => is_within(at, d) }) {
+        // The kill stands even when its folder cannot be moved, such as a mounted drive.
+        let went = bury_folder(mut s, at) catch { std.sys.IoError { .. } => false }
+        if !went { break }
+        gone.push(at.clone())
+        at = parent_of(at)
+    }
+    gone
+}
+
+/// Brings the buried folder that stood at `path` back.
+pub fn raise_folder(mut s: State, path: str) -> Outcome needs { std.sys.Fs } {
+    let .Some(i) = grave_of(s, path) else { return refused("${leaf(path)} is not in the trash any more") }
+    try {
+        reopen(mut s, parent_of(path))?
+        unbury(mut s, i)?
+    } catch {
+        std.sys.IoError { path: p, kind } => return refused("could not bring back $p ($kind)")
+    }
+    Outcome { ok: true }
+}
+
+/// Buries an empty folder because someone asked, rather than because its last wallpaper died.
+pub fn bury_asked(mut s: State, path: str) -> Outcome needs { std.sys.Fs, std.sys.Clock } {
+    let went = bury_folder(mut s, path) catch { std.sys.IoError { path: p, kind } => return refused("could not trash $p ($kind)") }
+    if went { Outcome { ok: true } } else { refused("${leaf(path)} is not empty") }
+}
+
+/// Makes sure `dir` stands, so a wallpaper can come back to it: raises the buried folders on the
+/// way, outermost first. One that is beyond saving is made anew.
+pub fn reopen(mut s: State, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(dir)? { return }
+    reopen(mut s, parent_of(dir))?
+    if grave_of(s, dir) is .Some(i) { unbury(mut s, i)? } else { std.sys.Fs.make_dir_all(dir)? }
+}
+
+/// The buried folders that stood right inside `dir` and whose place is still free.
+pub fn graves_in(s: State, dir: str) -> Vec<Entry> needs { std.sys.Fs } {
+    let out: Vec<Entry> = []
+    for i in 0..s.graves.len() {
+        let path = s.graves[i].path.clone()
+        if parent_of(path) != dir || (std.sys.Fs.exists(path) ?? true) { continue }
+        // Buried twice, only the last burial can still be raised.
+        if grave_of(s, path) == .Some(i) { out.push(s.graves[i].clone()) }
+    }
+    out
+}
+
+/// True when a folder holds nothing: no hidden file, no folder, no name we cannot even spell.
+pub fn is_bare(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = std.sys.Fs.list_lossless(dir)?
+    all.entries.is_empty() && all.invalid.is_empty()
+}
+
+/// Shows or hides buried folders, now and in later runs.
+pub fn veil(mut s: State, hide: bool) -> Outcome needs { std.sys.Fs } {
+    std.sys.write_text(s.veil_path, if hide { "hidden" } else { "shown" }) catch {
+        std.sys.IoError { path: p, kind } => return refused("could not write $p ($kind)")
+    }
+    s.veiled = hide
+    Outcome { ok: true }
+}
+
+pub fn read_veil(path: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
+    text.trim() == "hidden"
+}
+
+/// The last burial of `path` that is still in the trash. A file manager may have restored or
+/// deleted it behind our back.
+priv fn grave_of(s: State, path: str) -> Option<u64> needs { std.sys.Fs } {
+    let found: Option<u64> = .None
+    for i in 0..s.graves.len() {
+        let e = s.graves[i].clone()
+        if e.path == path && !e.trash.is_empty() && is_ours(s.trash_root, e) { found = .Some(i) }
+    }
+    found
+}
+
+priv fn unbury(mut s: State, i: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let e = s.graves[i].clone()
+    exhume(s.trash_root, e.trash, e.path)?
+    s.graves = [s.graves[k].clone() for k in 0..s.graves.len() if k != i]
+    append(s.graves_path, Entry { verdict: "back", path: e.path.clone(), trash: e.trash.clone() })?
+}

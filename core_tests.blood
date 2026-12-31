@@ -66,7 +66,7 @@ priv fn fresh() -> State needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.write_text("/w/a.png", "aa")?
     std.sys.write_text("/w/b.jpg", "bbbb")?
     std.sys.write_text("/w/README.md", "no")?
-    State { victims: scan(["/w"])?, ledger: [], dirs: ["/w"], ledger_path: "/s/log", trash_root: "/t", token: "t", home: "/home/j", settings_path: "/s/settings.toml", folder_path: "/s/folder" }
+    State { victims: scan(["/w"])?, ledger: [], dirs: ["/w"], ledger_path: "/s/log", graves: [], graves_path: "/s/graves", veil_path: "/s/veil", trash_root: "/t", token: "t", home: "/home/j", settings_path: "/s/settings.toml", folder_path: "/s/folder" }
 }
 
 test "a session kills, spares, undoes and remembers" {
@@ -96,7 +96,7 @@ test "a kill from an earlier run can be undone" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let s = fresh()?
         assert judge_in(mut s, 0, "nay").ok
-        let later = State { victims: scan(["/w"])?, ledger: read_ledger("/s/log")?, dirs: ["/w"], ledger_path: "/s/log", trash_root: "/t", token: "t", home: "/home/j", settings_path: "/s/settings.toml", folder_path: "/s/folder" }
+        let later = State { victims: scan(["/w"])?, ledger: read_ledger("/s/log")?, dirs: ["/w"], ledger_path: "/s/log", graves: [], graves_path: "/s/graves", veil_path: "/s/veil", trash_root: "/t", token: "t", home: "/home/j", settings_path: "/s/settings.toml", folder_path: "/s/folder" }
         assert later.victims.len() == 1
         let back = undo_in(mut later)
         assert back.ok

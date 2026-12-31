@@ -1,0 +1,207 @@
+namespace blood_on_the_wall
+
+// The ask: a folder that becomes empty goes to the 7-day trash as well. It stays on the list, marked
+// as different, it can be recovered, and it can be hidden.
+
+/// Two folders with one wallpaper each, `/w/nord/deep` and `/w/tech`, and a trash of their own.
+priv fn two_folders() -> State needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("/s")?
+    std.sys.Fs.make_dir_all("/w/nord/deep")?
+    std.sys.Fs.make_dir_all("/w/tech")?
+    std.sys.write_text("/w/nord/deep/n.png", "nn")?
+    std.sys.write_text("/w/tech/t.png", "tt")?
+    reborn(["/w"])?
+}
+
+/// The program as it starts: everything it knows comes from the disk.
+priv fn reborn(dirs: Vec<str>) -> State needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let standing = [d.clone() for d in dirs if std.sys.Fs.exists(d)?]
+    State {
+        victims: scan(standing)?, ledger: read_ledger("/s/log")?, dirs: dirs.clone(), ledger_path: "/s/log"
+        graves: read_ledger("/s/graves")?, graves_path: "/s/graves", veiled: read_veil("/s/veil"), veil_path: "/s/veil"
+        trash_root: "/t", token: "t", home: "/home/j", settings_path: "/s/settings.toml", folder_path: "/s/folder"
+    }
+}
+
+priv fn kill(mut s: State, path: str) -> Outcome needs { std.sys.Fs, std.sys.Clock } {
+    let at = std.u64.MAX
+    for i in 0..s.victims.len() { if s.victims[i].path == path && !s.victims[i].dead { at = i } }
+    judge_in(mut s, at, "nay")
+}
+
+test "folders emptied by a kill follow it to the trash, and one undo brings all of it back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = two_folders()?
+        assert pick(mut s, "/w/nord").ok
+        assert kill(mut s, "/w/nord/deep/n.png").buried == ["deep", "nord"]
+        assert !std.sys.Fs.exists("/w/nord")?
+        assert std.sys.Fs.read_text("/t/info/nord.trashinfo")?.contains("Path=/w/nord\n")
+        // The folder on trial is gone, so the picker opens where it stood.
+        assert browse(s, "").here.path == "/w"
+        assert undo_in(mut s).ok
+        assert std.sys.Fs.read_text("/w/nord/deep/n.png")? == "nn"
+        assert s.graves.is_empty()
+    }
+}
+
+test "a folder that still holds anything stays" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = two_folders()?
+        std.sys.write_text("/w/tech/.directory", "icon")?
+        std.sys.write_text("/w/nord/notes.txt", "mine")?
+        assert kill(mut s, "/w/tech/t.png").buried.is_empty()
+        assert kill(mut s, "/w/nord/deep/n.png").buried == ["deep"]
+        assert std.sys.Fs.read_text("/w/tech/.directory")? == "icon"
+        assert std.sys.Fs.read_text("/w/nord/notes.txt")? == "mine"
+        assert !bury_asked(mut s, "/w/nord").ok
+    }
+}
+
+test "a buried folder is listed in its old place, can be raised, and can be hidden" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = two_folders()?
+        std.sys.Fs.make_dir_all("/w/never-used")?
+        assert kill(mut s, "/w/nord/deep/n.png").ok
+        std.sys.Fs.set_times("/t/info/nord.trashinfo", .At(std.time.Timestamp { ns: 1 - 86_400_000_000_000 }), .At(std.time.Timestamp { ns: 1 - 86_400_000_000_000 }))?
+        s = reborn(["/w"])?
+        let seen = browse(s, "/w").folders
+        assert [f.name.clone() for f in seen] == ["never-used", "nord", "tech"]
+        assert [f.days_left for f in seen] == [.None, .Some(7), .None]
+        assert raise_folder(mut s, "/w/nord").ok
+        // Empty through us, so it may be buried again. A folder that was always empty may not.
+        assert [f.emptied for f in browse(s, "/w").folders] == [false, true, false]
+        assert bury_asked(mut s, "/w/nord").ok
+        assert !raise_folder(mut s, "/w/tech").ok
+        assert veil(mut s, true).ok
+        assert browse(reborn(["/w"])?, "/w").veiled
+        assert veil(mut s, false).ok
+        assert !browse(reborn(["/w"])?, "/w").veiled
+    }
+}
+
+test "a buried folder is deleted after its week, unless someone has put something in it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = two_folders()?
+        assert kill(mut s, "/w/nord/deep/n.png").ok
+        assert kill(mut s, "/w/tech/t.png").ok
+        std.sys.write_text("/t/files/tech/precious.txt", "precious")?
+        for name in ["deep", "nord", "tech", "w"] {
+            std.sys.Fs.set_times("/t/info/$name.trashinfo", .At(std.time.Timestamp { ns: 0 }), .At(std.time.Timestamp { ns: 0 }))?
+        }
+        let week: i64 = 7 * 86_400_000_000_000
+        assert reap("/t", "/s/graves", mut s.graves, std.time.Timestamp { ns: week - 1 })?.is_empty()
+        assert [g.path.clone() for g in reap("/t", "/s/graves", mut s.graves, std.time.Timestamp { ns: week })?] == ["/w/nord/deep", "/w/nord", "/w"]
+        assert !std.sys.Fs.exists("/t/files/nord")?
+        assert std.sys.Fs.read_text("/t/files/tech/precious.txt")? == "precious"
+        assert read_ledger("/s/graves")? == s.graves
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Fate { Home, Trash, Gone }
+
+priv const WALLS: [str; 3] = ["/w/a/1.png", "/w/a/b/2.png", "/w/c/3.png"]
+priv const ACTIONS: u64 = 11
+priv const STEPS: u64 = 4
+
+/// Where the wallpaper whose content is its own path is now, read from the disk alone. Traps when it is in two places.
+priv fn fate_of(path: str) -> Fate needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let home = std.sys.Fs.exists(path)? && std.sys.Fs.read_text(path)? == path
+    let trashed: u64 = 0
+    if std.sys.Fs.exists("/t/files")? {
+        for e in std.sys.Fs.list("/t/files")? {
+            if e.kind == .File && std.sys.Fs.read_text("/t/files/${e.name}")? == path { trashed += 1 }
+        }
+    }
+    assert trashed + (if home { 1 } else { 0 }) <= 1
+    if home { .Home } else if trashed == 1 { .Trash } else { .Gone }
+}
+
+/// Every order of up to STEPS actions out of: kill any of three wallpapers, spare one, undo, raise
+/// or bury either of two nested folders, restart, and let a week pass. `fates` and `verdicts` are
+/// worked out from the rules, never from the program.
+///
+/// 1. A wallpaper is always in its place or in the trash, and only a week in the trash deletes it.
+/// 2. An undo puts the last judged wallpaper back in its place, whatever happened to its folders.
+/// 3. Only folders with nothing in them are ever in the trash.
+/// 4. A folder in the trash is on the list and can be raised.
+/// 5. What the logs read back is what the program knew.
+test "no order of kills, undos, burials and restarts loses a wallpaper or a folder" {
+    let tried: u64 = 0
+    let total: u64 = 1
+    for _ in 0..STEPS { total *= ACTIONS }
+    for n in 0..total {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+            std.sys.Fs.make_dir_all("/s")?
+            std.sys.Fs.make_dir_all("/w/a/b")?
+            std.sys.Fs.make_dir_all("/w/c")?
+            for w in WALLS { std.sys.write_text(w, w)? }
+            std.sys.write_text("/w/c/notes.txt", "keep")?
+            let roots: Vec<str> = ["/w/a", "/w/c"]
+            let s = reborn(roots)?
+            let fates: Vec<Fate> = [.Home, .Home, .Home]
+            let verdicts: Vec<(u64, bool)> = []
+            let code = n
+            for _ in 0..STEPS {
+                let action = code % ACTIONS
+                code /= ACTIONS
+                if action < 3 {
+                    let done = kill(mut s, WALLS[action]).ok
+                    assert done == (fates[action] == .Home)
+                    if done { fates[action] = .Trash; verdicts.push((action, true)) }
+                } else if action == 3 {
+                    for i in 0..s.victims.len() {
+                        if s.victims[i].path == WALLS[1] && !s.victims[i].dead {
+                            assert judge_in(mut s, i, "yay").ok
+                            verdicts.push((1, false))
+                            break
+                        }
+                    }
+                } else if action == 4 {
+                    let done = undo_in(mut s).ok
+                    if verdicts.is_empty() { assert !done; continue }
+                    let (wall, killed) = verdicts[verdicts.len() - 1]
+                    assert done == (!killed || fates[wall] != .Gone)
+                    if done {
+                        if killed { fates[wall] = .Home }
+                        let _ = verdicts.pop()?
+                    }
+                } else if action == 5 || action == 6 {
+                    let dir = if action == 5 { "/w/a" } else { "/w/a/b" }
+                    let _ = raise_folder(mut s, dir)
+                } else if action == 7 || action == 8 {
+                    let _ = bury_asked(mut s, if action == 7 { "/w/a" } else { "/w/a/b" })
+                } else if action == 9 {
+                    assert read_ledger("/s/log")? == s.ledger
+                    assert read_ledger("/s/graves")? == s.graves
+                    s = reborn(roots)?
+                } else {
+                    let later = std.time.Timestamp { ns: std.sys.Clock.wall().ns + 8 * 86_400_000_000_000 }
+                    let _ = reap("/t", "/s/log", mut s.ledger, later)?
+                    let _ = reap("/t", "/s/graves", mut s.graves, later)?
+                    for i in 0..fates.len() { if fates[i] == .Trash { fates[i] = .Gone } }
+                }
+            }
+            for i in 0..WALLS.len() { assert fate_of(WALLS[i])? == fates[i] }
+            assert std.sys.Fs.read_text("/w/c/notes.txt")? == "keep"
+            assert read_ledger("/s/log")? == s.ledger
+            assert read_ledger("/s/graves")? == s.graves
+            if std.sys.Fs.exists("/t/files")? {
+                for e in std.sys.Fs.list("/t/files")? {
+                    if e.kind == .Dir { assert std.sys.Fs.list("/t/files/${e.name}")?.is_empty() }
+                }
+                for e in std.sys.Fs.list("/t/info")? {
+                    let note = std.sys.Fs.read_text("/t/info/${e.name}")?
+                    for (dir, above) in [("/w/a", "/w"), ("/w/a/b", "/w/a")] {
+                        if !note.contains("Path=$dir\n") || !std.sys.Fs.exists(above)? { continue }
+                        assert browse(s, above).folders.any({ f => f.path == dir && f.days_left.is_some() })
+                        assert raise_folder(mut s, dir).ok
+                        assert std.sys.Fs.exists(dir)?
+                    }
+                }
+            }
+        }
+        tried += 1
+    }
+    assert tried == 14641
+}

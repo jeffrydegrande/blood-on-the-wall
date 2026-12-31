@@ -5,22 +5,23 @@ namespace blood_on_the_wall
 pub struct Ask { path: str = "" }
 
 /// `count` is every wallpaper below the folder, `left` the ones not judged yet. `partial` means
-/// the tree was too big to finish counting.
+/// the tree was too big to finish counting. `emptied` is a folder with nothing in it any more
+/// after we killed something there, `days_left` is set for one that is in the trash.
 @derive(std.Json)
-pub struct Folder { name: str, path: str, count: u64, left: u64, partial: bool }
+pub struct Folder { name: str, path: str, count: u64, left: u64, partial: bool, emptied: bool = false, days_left: Option<i64> = .None }
 
 @derive(std.Json)
-pub struct Listing { ok: bool, error: str = "", here: Folder, parent: str, folders: Vec<Folder>, too_wide: bool, noctalia: Vec<str> }
+pub struct Listing { ok: bool, error: str = "", here: Folder, parent: str, folders: Vec<Folder>, too_wide: bool, noctalia: Vec<str>, veiled: bool = false }
 
 priv struct Tally { count: u64 = 0, left: u64 = 0, budget: u64 }
 
 /// How many directory entries one look at a folder may read, so browsing a home folder stays quick.
 priv const BUDGET: u64 = 60000
 
-/// Lists the folders inside `path` with their wallpaper counts. An empty `path` starts at the
-/// folder that holds everything being judged now.
-pub fn browse(s: State, path: str) -> Listing needs { std.sys.Fs } {
-    let at = if path.is_empty() { common_folder(s.dirs, s.home) } else { path.clone() }
+/// Lists the folders inside `path` with their wallpaper counts, buried ones included. An empty
+/// `path` starts at the folder that holds everything being judged now.
+pub fn browse(s: State, path: str) -> Listing needs { std.sys.Fs, std.sys.Clock } {
+    let at = if path.is_empty() { nearest_standing(common_folder(s.dirs, s.home)) } else { path.clone() }
     let full = std.sys.Fs.resolve(at) catch { std.sys.IoError { path: p, kind } => return no_listing("cannot open $p ($kind)") }
     let entries = std.sys.Fs.list(full) catch { std.sys.IoError { path: p, kind } => return no_listing("cannot open $p ($kind)") }
     let spared = spared_paths(s.ledger)
@@ -36,7 +37,8 @@ pub fn browse(s: State, path: str) -> Listing needs { std.sys.Fs } {
                 total.count += t.count
                 total.left += t.left
                 total.budget = t.budget
-                folders.push(Folder { name: e.name.clone(), path: child, count: t.count, left: t.left, partial: t.budget == 0 })
+                let emptied = t.count == 0 && s.ledger.any({ l => l.verdict == "nay" && is_within(l.path, child) }) && (is_bare(child) ?? false)
+                folders.push(Folder { name: e.name.clone(), path: child, count: t.count, left: t.left, partial: t.budget == 0, emptied })
             }
             .File => if mime_of(e.name).is_some() {
                 total.count += 1
@@ -45,9 +47,14 @@ pub fn browse(s: State, path: str) -> Listing needs { std.sys.Fs } {
             _ => {}
         }
     }
+    for g in graves_in(s, full) {
+        let days = days_left(s.trash_root, g, std.sys.Clock.wall()) catch { std.sys.IoError { .. } => continue }
+        folders.push(Folder { name: leaf(g.path), path: g.path.clone(), count: 0, left: 0, partial: false, days_left: .Some(days) })
+    }
+    folders.sort_by({ (a: Folder, b: Folder) -> std.Ordering => a.name.cmp(b.name) })
     let here = Folder { name: leaf(full), path: full.clone(), count: total.count, left: total.left, partial: total.budget == 0 }
     let parent = if full == "/" { "" } else { std.path.parent(full) ?? "" }
-    Listing { ok: true, here, parent: parent.clone(), folders, too_wide: is_too_wide(full, s.home), noctalia: noctalia_now(s) }
+    Listing { ok: true, here, parent: parent.clone(), folders, too_wide: is_too_wide(full, s.home), noctalia: noctalia_now(s), veiled: s.veiled }
 }
 
 /// Makes `path` the folder on trial and remembers it. An empty `path` follows Noctalia instead.
@@ -102,6 +109,13 @@ pub fn common_folder(dirs: Vec<str>, home: str) -> str {
         }
     }
     if is_too_wide(best, home) { dirs[0].clone() } else { best }
+}
+
+/// `path`, or the closest folder above it when it is gone, as after its last wallpaper was killed.
+priv fn nearest_standing(path: str) -> str needs { std.sys.Fs } {
+    let at = path.clone()
+    while at != "/" && !(std.sys.Fs.exists(at) ?? true) { at = parent_of(at) }
+    at
 }
 
 /// True for the home folder and everything above it. Judging those would put every icon and
